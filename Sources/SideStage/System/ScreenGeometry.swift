@@ -114,17 +114,18 @@ public struct StageSideGeometry: Equatable, Sendable {
         isRailCollapsed: Bool,
         isRailPeekingOverlay: Bool = false,
         edgePullRevealProgress: CGFloat = 0.0,
-        outerMargin: Double = 0.0
+        outerMargin: Double = 0.0,
+        oppositeDockedRailWidth: CGFloat = 0.0
     ) -> StageSideGeometry {
         let thumbW = round(CGFloat(min(AppSettings.maxThumbnailWidth, max(AppSettings.minThumbnailWidth, thumbnailWidth))))
         let expandedCardW = thumbW + ThumbnailDeckLayout.cardInnerPadding * 2.0
         // When docked: 0pt outer padding (edge-to-edge).
         // When hidden & popped up on hover (`isRailCollapsed`): widen panel by `peekContainerPadding * 2`
-        // so there is crisp padding around all edges of the sidebar while thumbnails stay the exact same size!
+        // so there is crisp horizontal padding around thumbnails while spanning 100% top-to-bottom!
         let extraPeekPad = isRailCollapsed ? Self.peekContainerPadding : 0.0
         let railW = expandedCardW + extraPeekPad * 2.0
         let margin = CGFloat(max(0.0, outerMargin))
-        let verticalRailInset: CGFloat = isRailCollapsed ? 4.0 : 0.0
+        let oppRailClearance = max(0.0, oppositeDockedRailWidth)
 
         // Rail visibility: docked (!isRailCollapsed), peeking via screen-edge push (isRailPeekingOverlay), or mid-drag pull
         let effectiveReveal: CGFloat
@@ -134,8 +135,9 @@ public struct StageSideGeometry: Equatable, Sendable {
             effectiveReveal = min(1.0, max(0.0, edgePullRevealProgress))
         }
 
-        let railHeight = max(180.0, visibleDisplayCGRect.height - verticalRailInset * 2.0)
-        let railY = visibleDisplayCGRect.minY + verticalRailInset
+        // Full top-to-bottom height in both docked and popover modes (zero vertical gap at top or bottom!)
+        let railHeight = max(180.0, visibleDisplayCGRect.height)
+        let railY = visibleDisplayCGRect.minY
 
         let dockedRailX: CGFloat
         let hiddenRailX: CGFloat
@@ -165,16 +167,20 @@ public struct StageSideGeometry: Equatable, Sendable {
         switch side {
         case .left:
             let outerLeft = reserveRailSpace ? (dockedRailX + railW) : (visibleDisplayCGRect.minX + margin)
+            let maxAllowedRight = visibleDisplayCGRect.maxX - max(margin, oppRailClearance)
             let seamX = round(visibleDisplayCGRect.minX + visibleDisplayCGRect.width * CGFloat(stageWidthFraction))
-            let innerRight = isCoupledSplitScreen ? (seamX - floor(margin * 0.5)) : (seamX - margin)
+            let rawInnerRight = isCoupledSplitScreen ? (seamX - floor(margin * 0.5)) : (seamX - margin)
+            let innerRight = min(maxAllowedRight, rawInnerRight)
             stageMinX = round(outerLeft)
             stageMaxX = max(stageMinX + 220.0, round(innerRight))
 
         case .right:
             let outerRight = reserveRailSpace ? dockedRailX : (visibleDisplayCGRect.maxX - margin)
+            let minAllowedLeft = visibleDisplayCGRect.minX + max(margin, oppRailClearance)
             // Use exact complementary pixel seam `(1.0 - stageWidthFraction)` so coupled Left & Right stages touch with 0px gap!
             let seamX = round(visibleDisplayCGRect.minX + visibleDisplayCGRect.width * CGFloat(1.0 - stageWidthFraction))
-            let innerLeft = isCoupledSplitScreen ? (seamX + ceil(margin * 0.5)) : (seamX + margin)
+            let rawInnerLeft = isCoupledSplitScreen ? (seamX + ceil(margin * 0.5)) : (seamX + margin)
+            let innerLeft = max(minAllowedLeft, rawInnerLeft)
             stageMaxX = round(outerRight)
             stageMinX = min(stageMaxX - 220.0, round(innerLeft))
         }
@@ -186,11 +192,19 @@ public struct StageSideGeometry: Equatable, Sendable {
             height: stageWindowHeight
         )
 
-        // Stage Inner Boundary Resize Handle (12pt interactive strip right on the stage's inner seam)
+        // Stage Inner Boundary Resize Handle (12pt interactive strip on the stage's inner seam, clamped inside display
+        // and clear of any opposite docked sidebar handle or far-edge pull strip so 100%-width stages stay draggable!)
         let handleW: CGFloat = 12.0
-        let boundaryX: CGFloat = (side == .right)
+        let rawBoundaryX: CGFloat = (side == .right)
             ? (stageRect.minX - handleW * 0.5)
             : (stageRect.maxX - handleW * 0.5)
+        let minBoundaryX: CGFloat = (side == .right && oppRailClearance > 0)
+            ? (visibleDisplayCGRect.minX + oppRailClearance + 6.0)
+            : (visibleDisplayCGRect.minX + 3.0)
+        let maxBoundaryX: CGFloat = (side == .left && oppRailClearance > 0)
+            ? (visibleDisplayCGRect.maxX - oppRailClearance - handleW - 6.0)
+            : (visibleDisplayCGRect.maxX - handleW - 3.0)
+        let boundaryX = min(max(minBoundaryX, rawBoundaryX), max(minBoundaryX, maxBoundaryX))
         let boundaryHandleRect = CGRect(
             x: round(boundaryX),
             y: stageRect.minY + 6.0,
@@ -256,10 +270,13 @@ public struct StageSideDropZoneGeometry: Equatable, Identifiable, Sendable {
     public var id: String { side.rawValue }
 
     /// Centers this side's drop box directly over `stageWindowCGRect` (clamped inside `visibleDisplayCGRect`).
+    /// When both Left & Right stages are active and overlap such that their centers are closer than `cardWidth + 28pt`,
+    /// separates the two drop cards symmetrically side-by-side so neither drop card occludes the other!
     public static func compute(
         side: StageSide,
         stageWindowCGRect: CGRect,
-        visibleDisplayCGRect: CGRect
+        visibleDisplayCGRect: CGRect,
+        oppositeStageWindowCGRect: CGRect? = nil
     ) -> StageSideDropZoneGeometry {
         let bleed = shadowBleedPadding
         let minCardX = visibleDisplayCGRect.minX + 16.0
@@ -267,7 +284,27 @@ public struct StageSideDropZoneGeometry: Equatable, Identifiable, Sendable {
         let minCardY = visibleDisplayCGRect.minY + 16.0
         let maxCardY = max(minCardY, visibleDisplayCGRect.maxY - cardHeight - 16.0)
 
-        let cardX = min(maxCardX, max(minCardX, round(stageWindowCGRect.midX - cardWidth * 0.5)))
+        let resolvedCenterX: CGFloat
+        if let oppRect = oppositeStageWindowCGRect {
+            let leftRect = (side == .left) ? stageWindowCGRect : oppRect
+            let rightRect = (side == .right) ? stageWindowCGRect : oppRect
+            let minCenterSeparation = cardWidth + 28.0
+            if rightRect.midX - leftRect.midX < minCenterSeparation {
+                let rawSharedMidX = (leftRect.midX + rightRect.midX) * 0.5
+                let minSharedMidX = visibleDisplayCGRect.minX + 16.0 + cardWidth * 0.5 + minCenterSeparation * 0.5
+                let maxSharedMidX = max(minSharedMidX, visibleDisplayCGRect.maxX - 16.0 - cardWidth * 0.5 - minCenterSeparation * 0.5)
+                let sharedMidX = min(maxSharedMidX, max(minSharedMidX, rawSharedMidX))
+                resolvedCenterX = (side == .left)
+                    ? (sharedMidX - minCenterSeparation * 0.5)
+                    : (sharedMidX + minCenterSeparation * 0.5)
+            } else {
+                resolvedCenterX = stageWindowCGRect.midX
+            }
+        } else {
+            resolvedCenterX = stageWindowCGRect.midX
+        }
+
+        let cardX = min(maxCardX, max(minCardX, round(resolvedCenterX - cardWidth * 0.5)))
         let cardY = min(maxCardY, max(minCardY, round(stageWindowCGRect.midY - cardHeight * 0.5)))
         let cardRect = CGRect(x: cardX, y: cardY, width: cardWidth, height: cardHeight)
 

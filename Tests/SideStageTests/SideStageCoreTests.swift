@@ -238,6 +238,7 @@ struct SideStageCoreTests {
     @MainActor
     func dualSideSplitScreenBalanceAndCodablePersistence() throws {
         let settings = AppSettings()
+        settings.coupleDualStageWidths = true
         settings.rightStageEnabled = true
         settings.setStageWidthFraction(0.40, for: .right)
 
@@ -1233,5 +1234,104 @@ struct SideStageCoreTests {
         #expect(decoded.monitorProfiles.count == 3)
         #expect(decoded.monitorProfiles.first(where: { $0.displayID == builtInID })?.isEnabled == false)
         #expect(decoded.monitorProfiles.first(where: { $0.displayID == extID })?.isEnabled == true)
+    }
+
+    @Test("Full top-to-bottom rail height, 100% stage width, and overlapping Left & Right stages with separated drop zones")
+    @MainActor
+    func fullHeightPopoverRail100PercentWidthAndOverlappingStages() throws {
+        let fullDisplay = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let visibleDisplay = CGRect(x: 0, y: 33, width: 1512, height: 949)
+
+        // 1. Both popover (`isRailCollapsed == true`) and docked (`isRailCollapsed == false`) rails span 100% top-to-bottom!
+        let popoverGeom = StageSideGeometry.compute(
+            side: .right,
+            fullDisplayCGRect: fullDisplay,
+            visibleDisplayCGRect: visibleDisplay,
+            stageWidthFraction: 1.0,
+            isCoupledSplitScreen: false,
+            thumbnailWidth: 148,
+            railLayoutMode: .dockedBesideStage,
+            isRailCollapsed: true,
+            isRailPeekingOverlay: true,
+            outerMargin: 0
+        )
+        #expect(popoverGeom.railCGRect.minY == visibleDisplay.minY)
+        #expect(popoverGeom.railCGRect.maxY == visibleDisplay.maxY)
+        // At 100% width with auto-hidden rail, stage spans 100% of display width and boundary handle stays on-screen!
+        #expect(popoverGeom.stageWindowCGRect == visibleDisplay)
+        #expect(popoverGeom.stageBoundaryHandleCGRect.minX >= visibleDisplay.minX + 3.0)
+        #expect(popoverGeom.stageBoundaryHandleCGRect.maxX <= visibleDisplay.maxX - 3.0)
+
+        let dockedGeom = StageSideGeometry.compute(
+            side: .right,
+            fullDisplayCGRect: fullDisplay,
+            visibleDisplayCGRect: visibleDisplay,
+            stageWidthFraction: 1.0,
+            isCoupledSplitScreen: false,
+            thumbnailWidth: 148,
+            railLayoutMode: .dockedBesideStage,
+            isRailCollapsed: false,
+            isRailPeekingOverlay: false,
+            outerMargin: 0
+        )
+        #expect(dockedGeom.railCGRect.minY == visibleDisplay.minY)
+        #expect(dockedGeom.railCGRect.maxY == visibleDisplay.maxY)
+        #expect(dockedGeom.stageWindowCGRect.minX == 0)
+        #expect(dockedGeom.stageWindowCGRect.maxX == dockedGeom.railCGRect.minX)
+
+        // 2. Default uncoupled Left & Right stages each allow up to 100% width and overlap without shrinking each other!
+        let settings = AppSettings()
+        #expect(settings.coupleDualStageWidths == false)
+        settings.leftStageEnabled = true
+        settings.rightStageEnabled = true
+        settings.setStageWidthFraction(0.80, for: .left)
+        settings.setStageWidthFraction(1.00, for: .right)
+        #expect(abs(settings.leftStageWidthFraction - 0.80) < 0.001)
+        #expect(abs(settings.rightStageWidthFraction - 1.00) < 0.001)
+
+        // When opposite rail is docked (158pt), a 100%-width Right Stage stops right at the docked Left Rail without covering it!
+        let oppRailW = dockedGeom.railCGRect.width
+        let rightOverlappingWithLeftRail = StageSideGeometry.compute(
+            side: .right,
+            fullDisplayCGRect: fullDisplay,
+            visibleDisplayCGRect: visibleDisplay,
+            stageWidthFraction: 1.0,
+            isCoupledSplitScreen: false,
+            thumbnailWidth: 148,
+            railLayoutMode: .dockedBesideStage,
+            isRailCollapsed: false,
+            outerMargin: 0,
+            oppositeDockedRailWidth: oppRailW
+        )
+        #expect(rightOverlappingWithLeftRail.stageWindowCGRect.minX == oppRailW)
+        #expect(rightOverlappingWithLeftRail.stageBoundaryHandleCGRect.minX >= oppRailW + 6.0)
+
+        // 3. Overlapping Left & Right stages separate their Mini-Stage Drop Cards side-by-side so they never collide!
+        let leftOverlapping = StageSideGeometry.compute(
+            side: .left,
+            fullDisplayCGRect: fullDisplay,
+            visibleDisplayCGRect: visibleDisplay,
+            stageWidthFraction: 1.0,
+            isCoupledSplitScreen: false,
+            thumbnailWidth: 148,
+            railLayoutMode: .dockedBesideStage,
+            isRailCollapsed: false,
+            outerMargin: 0,
+            oppositeDockedRailWidth: oppRailW
+        )
+        let leftDrop = StageSideDropZoneGeometry.compute(
+            side: .left,
+            stageWindowCGRect: leftOverlapping.stageWindowCGRect,
+            visibleDisplayCGRect: visibleDisplay,
+            oppositeStageWindowCGRect: rightOverlappingWithLeftRail.stageWindowCGRect
+        )
+        let rightDrop = StageSideDropZoneGeometry.compute(
+            side: .right,
+            stageWindowCGRect: rightOverlappingWithLeftRail.stageWindowCGRect,
+            visibleDisplayCGRect: visibleDisplay,
+            oppositeStageWindowCGRect: leftOverlapping.stageWindowCGRect
+        )
+        #expect(!leftDrop.cardCGRect.intersects(rightDrop.cardCGRect))
+        #expect(rightDrop.cardCGRect.minX - leftDrop.cardCGRect.maxX >= 28.0)
     }
 }

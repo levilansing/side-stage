@@ -432,7 +432,7 @@ public struct OnboardingWindowView: View {
                 Divider()
 
                 HStack {
-                    Toggle("Enable Left Stage (Full Split-Screen Balance)", isOn: $settings.leftStageEnabled)
+                    Toggle("Enable Left Stage", isOn: $settings.leftStageEnabled)
                         .fontWeight(.medium)
                         .onChange(of: settings.leftStageEnabled) { _, on in
                             if on && coordinator.stages(for: .left).isEmpty {
@@ -440,10 +440,18 @@ public struct OnboardingWindowView: View {
                             }
                         }
                     Spacer()
-                    if settings.leftStageEnabled && settings.rightStageEnabled {
-                        Text("Left \(Int(round(settings.leftStageWidthFraction * 100)))% | Right \(Int(round(settings.rightStageWidthFraction * 100)))%")
+                    if settings.leftStageEnabled {
+                        Text("Width: \(Int(round(settings.leftStageWidthFraction * 100)))%")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
+                        Slider(
+                            value: Binding(
+                                get: { settings.leftStageWidthFraction },
+                                set: { settings.setStageWidthFraction($0, for: .left) }
+                            ),
+                            in: AppSettings.minStageWidthFraction...(settings.isFullSplitScreenActive ? AppSettings.maxCoupledSplitStageWidthFraction : AppSettings.maxStageWidthFraction)
+                        )
+                        .frame(width: 180)
                     }
                 }
 

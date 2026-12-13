@@ -231,8 +231,8 @@ public struct SettingsView: View {
             }
 
             if settings.leftStageEnabled && settings.rightStageEnabled {
-                Section("Dual-Stage Split Screen Balance") {
-                    Toggle("Fill Entire Screen (Left & Right Stages Meet in Middle)", isOn: $settings.coupleDualStageWidths)
+                Section("Dual-Stage Widths & Overlap") {
+                    Toggle("Link Left & Right as Split Screen (Share Center Divider)", isOn: $settings.coupleDualStageWidths)
 
                     if settings.coupleDualStageWidths {
                         VStack(alignment: .leading, spacing: 6) {
@@ -248,15 +248,18 @@ public struct SettingsView: View {
                                     get: { settings.leftStageWidthFraction },
                                     set: { settings.setStageWidthFraction($0, for: .left) }
                                 ),
-                                in: AppSettings.minStageWidthFraction...AppSettings.maxStageWidthFraction
+                                in: AppSettings.minStageWidthFraction...AppSettings.maxCoupledSplitStageWidthFraction
                             )
-                            Text("Tip: You can also drag the vertical divider handle right in the middle between your Left and Right stages anytime.")
+                            Text("Tip: Drag the vertical divider handle between your Left and Right stages anytime.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     } else {
                         stageWidthSliderRow(title: "Left Stage Width", side: .left)
                         stageWidthSliderRow(title: "Right Stage Width", side: .right)
+                        Text("Tip: Each stage can expand up to 100% and overlap — clicking or switching a stage brings it cleanly to the front.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             } else if settings.rightStageEnabled {

@@ -105,7 +105,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
         if let existing = onboardingWindow {
             existing.center()
-            existing.level = .floating
+            existing.level = .normal
             existing.makeKeyAndOrderFront(nil)
             existing.orderFrontRegardless()
             NSApp.activate()
@@ -120,7 +120,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         )
         window.title = "SideStage — Guided Setup & Tour"
         window.minSize = NSSize(width: 660, height: 500)
-        window.level = .floating
+        window.level = .normal
         window.hidesOnDeactivate = false
         window.isReleasedWhenClosed = false
         window.delegate = self

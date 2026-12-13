@@ -172,6 +172,8 @@ public final class StageCoordinator {
     public var activeSplitResizePreview: SplitResizePreviewState?
     public var activePinnedResizePreview: PinnedResizePreviewState?
     public var isActivelyResizingRailSide: StageSide?
+    public var isRailSpotlightElevated: Bool = false
+    public private(set) var activeForegroundSide: StageSide = .right
     public var currentlyFocusedWindowID: UInt32?
     public var showStartupPinnedRestorePrompt: Bool = false
     public var missingPinnedStagesCount: Int = 0
@@ -192,6 +194,8 @@ public final class StageCoordinator {
     @ObservationIgnored
     public var interactivePanelWindowNumbersProvider: () -> Set<Int> = { [] }
     @ObservationIgnored
+    public var railPanelWindowIDProvider: (StageSide) -> UInt32? = { _ in nil }
+    @ObservationIgnored
     public var onPanelsNeedSync: (() -> Void)?
     @ObservationIgnored
     public var onMonitorActiveStateChanged: (() -> Void)?
@@ -199,6 +203,10 @@ public final class StageCoordinator {
     public var onSetRailPopoverKeyable: ((StageSide, Bool) -> Void)?
 
     // Internal Coordination
+    @ObservationIgnored
+    private var spotlightElevationTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var pendingEmptyStageRailFrontOrderSides: Set<StageSide> = Set(StageSide.allCases)
     @ObservationIgnored
     private var knownUntrackedWindowIDs: Set<UInt32> = []
     @ObservationIgnored
@@ -328,13 +336,19 @@ public final class StageCoordinator {
             let prevSig = self.lastLayoutSignature
             if nextSig != prevSig {
                 self.lastLayoutSignature = nextSig
-                // If a side was just turned OFF, unpark its windows cleanly
+                // If a side was just turned OFF, unpark its windows cleanly; if turned ON or uncollapsed, order empty rail front
                 if self.isSideStageActiveForCurrentDisplays {
                     if prevSig?.leftEnabled == true && !nextSig.leftEnabled {
                         self.unparkSideWindows(.left)
+                    } else if (prevSig?.leftEnabled == false && nextSig.leftEnabled)
+                        || (prevSig?.leftCollapsed == true && !nextSig.leftCollapsed) {
+                        self.requestEmptyStageRailFrontOrder(for: .left)
                     }
                     if prevSig?.rightEnabled == true && !nextSig.rightEnabled {
                         self.unparkSideWindows(.right)
+                    } else if (prevSig?.rightEnabled == false && nextSig.rightEnabled)
+                        || (prevSig?.rightCollapsed == true && !nextSig.rightCollapsed) {
+                        self.requestEmptyStageRailFrontOrder(for: .right)
                     }
                     self.scheduleCoalescedSettingsRelayout()
                 }
@@ -743,6 +757,14 @@ public final class StageCoordinator {
         return ScreenCoordinateConverter.appKitToCG(screen.visibleFrame)
     }
 
+    public func requestEmptyStageRailFrontOrder(for side: StageSide) {
+        pendingEmptyStageRailFrontOrderSides.insert(side)
+    }
+
+    public func consumePendingEmptyStageRailFrontOrder(for side: StageSide) -> Bool {
+        pendingEmptyStageRailFrontOrderSides.remove(side) != nil
+    }
+
     public func pulseHighlightRail() {
         guard isSideStageActiveForCurrentDisplays else { return }
         if !settings.rightStageEnabled && !settings.leftStageEnabled {
@@ -750,6 +772,17 @@ public final class StageCoordinator {
         }
         if settings.rightStageEnabled && settings.rightRailCollapsed {
             settings.rightRailCollapsed = false
+        }
+        for side in StageSide.allCases where settings.isSideEnabled(side) {
+            requestEmptyStageRailFrontOrder(for: side)
+        }
+        isRailSpotlightElevated = true
+        spotlightElevationTask?.cancel()
+        spotlightElevationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1650))
+            guard !Task.isCancelled, let self else { return }
+            self.isRailSpotlightElevated = false
+            self.onPanelsNeedSync?()
         }
         settings.railHighlightPulseCount &+= 1
         onPanelsNeedSync?()
@@ -762,6 +795,20 @@ public final class StageCoordinator {
         let hiddenAtRest = !settings.isSideEnabled(side) || settings.isRailCollapsed(for: side)
         let isPeeking = settings.isSideEnabled(side) && (dragMonitor.peekingRailSide == side)
 
+        let oppositeSide: StageSide = (side == .right) ? .left : .right
+        let oppositeDockedRailWidth: CGFloat = {
+            guard settings.isSideEnabled(oppositeSide),
+                  settings.railLayoutMode == .dockedBesideStage,
+                  !settings.isRailCollapsed(for: oppositeSide) else {
+                return 0.0
+            }
+            let oppThumbW = round(CGFloat(min(
+                AppSettings.maxThumbnailWidth,
+                max(AppSettings.minThumbnailWidth, settings.thumbnailWidth(for: oppositeSide))
+            )))
+            return oppThumbW + ThumbnailDeckLayout.cardInnerPadding * 2.0
+        }()
+
         return StageSideGeometry.compute(
             side: side,
             fullDisplayCGRect: primaryFullDisplayCGRect,
@@ -773,16 +820,39 @@ public final class StageCoordinator {
             isRailCollapsed: hiddenAtRest,
             isRailPeekingOverlay: isPeeking,
             edgePullRevealProgress: pullProgress,
-            outerMargin: settings.stageOuterMargin
+            outerMargin: settings.stageOuterMargin,
+            oppositeDockedRailWidth: oppositeDockedRailWidth
         )
+    }
+
+    public var stagesCurrentlyOverlap: Bool {
+        guard settings.leftStageEnabled && settings.rightStageEnabled && !settings.isFullSplitScreenActive else {
+            return false
+        }
+        let leftRect = geometry(for: .left).stageWindowCGRect
+        let rightRect = geometry(for: .right).stageWindowCGRect
+        return leftRect.maxX > rightRect.minX + 1.0
     }
 
     public func dropZoneGeometry(for side: StageSide) -> StageSideDropZoneGeometry {
         let geom = geometry(for: side)
+        let oppositeSide: StageSide = (side == .right) ? .left : .right
+        let oppositeRect: CGRect? = {
+            guard settings.isSideEnabled(oppositeSide) else { return nil }
+            if dragMonitor.isDraggingWindow,
+               let originStageID = dragMonitor.draggedOriginStageID,
+               let activeOpp = activeStage(for: oppositeSide),
+               activeOpp.id == originStageID,
+               activeOpp.slots.count <= 1 {
+                return nil
+            }
+            return geometry(for: oppositeSide).stageWindowCGRect
+        }()
         return StageSideDropZoneGeometry.compute(
             side: side,
             stageWindowCGRect: geom.stageWindowCGRect,
-            visibleDisplayCGRect: geom.visibleDisplayCGRect
+            visibleDisplayCGRect: geom.visibleDisplayCGRect,
+            oppositeStageWindowCGRect: oppositeRect
         )
     }
 
@@ -831,8 +901,13 @@ public final class StageCoordinator {
     }
 
     public func maxAllowedWindowX(for side: StageSide, geom: StageSideGeometry) -> CGFloat? {
-        if side == .right && settings.railLayoutMode == .dockedBesideStage && !geom.isRailCollapsed {
-            return geom.railCGRect.minX
+        if settings.railLayoutMode == .dockedBesideStage {
+            if side == .right && !geom.isRailCollapsed {
+                return geom.railCGRect.minX
+            }
+            if side == .left && settings.rightStageEnabled && !settings.rightRailCollapsed {
+                return geometry(for: .right).railCGRect.minX
+            }
         }
         return nil
     }
@@ -892,6 +967,7 @@ public final class StageCoordinator {
     ) {
         guard let targetIdx = stages.firstIndex(where: { $0.id == targetStageID }) else { return }
         let side = stages[targetIdx].side
+        activeForegroundSide = side
         if !settings.isSideEnabled(side) {
             settings.setSideEnabled(side, true)
         }
@@ -909,7 +985,12 @@ public final class StageCoordinator {
             if !current.missingSlots.isEmpty {
                 Task { await restoreMissingWindows(in: targetStageID) }
             }
-            focusLiveWindows(of: current, preferredWindowID: resolvedFocusWID)
+            if current.liveSlots.isEmpty {
+                requestEmptyStageRailFrontOrder(for: side)
+                onPanelsNeedSync?()
+            } else {
+                focusLiveWindows(of: current, preferredWindowID: resolvedFocusWID)
+            }
             persistWorkspaceState()
             return
         }
@@ -919,6 +1000,9 @@ public final class StageCoordinator {
         suppressFocusActivation(duration: 0.50, outgoingPIDs: outgoingPIDs)
         activeStageIDBySide[side] = targetStageID
         let incomingStage = stages[targetIdx]
+        if incomingStage.liveSlots.isEmpty {
+            requestEmptyStageRailFrontOrder(for: side)
+        }
 
         // Immediately freeze the newly selected stage's thumbnails and resume live captures on the deselected stage!
         syncThumbnailMonitoring()
@@ -1104,11 +1188,27 @@ public final class StageCoordinator {
         dragMonitor.stageByIDProvider = { [weak self] id in
             self?.stage(by: id)
         }
-        dragMonitor.canEdgePeekForSide = { [weak self] side in
+        dragMonitor.canKeepEdgePeekOpenForSide = { [weak self] side in
             guard let self else { return false }
             return self.settings.edgePushPopUpEnabled
                 && self.settings.isSideEnabled(side)
-                && self.settings.isRailCollapsed(for: side)
+        }
+        dragMonitor.canEdgePeekForSide = { [weak self] side in
+            guard let self else { return false }
+            guard self.settings.edgePushPopUpEnabled && self.settings.isSideEnabled(side) else { return false }
+            if self.settings.isRailCollapsed(for: side) {
+                return true
+            }
+            guard self.settings.railLayoutMode == .dockedBesideStage,
+                  let railWID = self.railPanelWindowIDProvider(side),
+                  railWID > 0 else {
+                return false
+            }
+            let railRect = self.geometry(for: side).railCGRect
+            return AccessibilityBridge.shared.isWindowOccludedByHigherNormalWindow(
+                windowID: railWID,
+                targetRect: railRect
+            )
         }
         dragMonitor.railHitTester = { [weak self] cgPoint in
             guard let self else { return nil }
@@ -1690,6 +1790,8 @@ public final class StageCoordinator {
 
         // Update fraction & apply live ~35fps coalesced window resizing off `@MainActor` so browser/app contents
         // reflow smoothly as you drag!
+        activeForegroundSide = side
+        promoteActiveStageSideAboveOverlappingOppositeIfNeeded(side: side, anchorFocusedWindowID: nil)
         liveResizeStatusBadge = formatBoundaryResizeBadge(primarySide: side)
         settings.setStageWidthFraction(rawFraction, for: side)
         liveResizeStatusBadge = formatBoundaryResizeBadge(primarySide: side)
@@ -2708,6 +2810,7 @@ public final class StageCoordinator {
     }
 
     private func focusLiveWindows(of stage: Stage, preferredWindowID: UInt32? = nil) {
+        activeForegroundSide = stage.side
         suppressFocusActivation(duration: 0.50)
         let focusSlot = preferredSlotForFocus(in: stage, preferredWindowID: preferredWindowID)
         if let focusSlot {
@@ -2751,7 +2854,8 @@ public final class StageCoordinator {
             onPanelsNeedSync?()
             return
         }
-        for side in StageSide.allCases where settings.isSideEnabled(side) {
+        let orderedSides: [StageSide] = (activeForegroundSide == .right) ? [.left, .right] : [.right, .left]
+        for side in orderedSides where settings.isSideEnabled(side) {
             let geom = geometry(for: side)
             let maxX = maxAllowedWindowX(for: side, geom: geom)
             let active = activeStage(for: side)
@@ -2793,6 +2897,50 @@ public final class StageCoordinator {
             }
         }
         onPanelsNeedSync?()
+    }
+
+    /// When Left and Right stages overlap, ensures all visible windows of `side`'s active stage (split siblings + cross-stage
+    /// pinned window) rise together as a cohesive group above the opposite side's stage without stealing focus!
+    private func promoteActiveStageSideAboveOverlappingOppositeIfNeeded(
+        side: StageSide,
+        anchorFocusedWindowID: UInt32?
+    ) {
+        activeForegroundSide = side
+        guard stagesCurrentlyOverlap else { return }
+
+        var sideWIDs: [UInt32] = []
+        if let pin = activePinnedWindow(for: side), pin.isLiveActiveOnDesktop, let pWID = pin.slot.runtimeWindowID {
+            sideWIDs.append(pWID)
+        }
+        if let active = activeStage(for: side) {
+            for slot in active.liveSlots where !slot.inNativeFullScreen {
+                if let wid = slot.runtimeWindowID, !sideWIDs.contains(wid) {
+                    sideWIDs.append(wid)
+                }
+            }
+        }
+        guard !sideWIDs.isEmpty else { return }
+
+        let resolvedAnchor: UInt32? = {
+            if let explicit = anchorFocusedWindowID, sideWIDs.contains(explicit) {
+                return explicit
+            }
+            return AccessibilityBridge.shared.topmostVisibleWindowID(in: Set(sideWIDs)) ?? sideWIDs.first
+        }()
+        guard let anchorWID = resolvedAnchor else { return }
+
+        let oppositeSide: StageSide = (side == .right) ? .left : .right
+        if anchorFocusedWindowID == nil,
+           let oppTopWID = topmostVisibleStageWindowID(for: oppositeSide, includeOtherSideIfCoupled: false),
+           AccessibilityBridge.shared.topmostVisibleWindowID(in: [anchorWID, oppTopWID]) == oppTopWID {
+            _ = SkyLightBridge.shared.orderWindowAbove(anchorWID, relativeTo: oppTopWID)
+        }
+
+        var prevAboveWID = anchorWID
+        for sibWID in sideWIDs where sibWID != anchorWID {
+            _ = SkyLightBridge.shared.orderWindowBelow(sibWID, relativeTo: prevAboveWID)
+            prevAboveWID = sibWID
+        }
     }
 
     // MARK: - Window Lifecycle, Manual Resize Auto-Reflow, Fullscreen Return, & Restoration
@@ -2932,6 +3080,8 @@ public final class StageCoordinator {
                 if let pin = activePinnedWindow(for: side), pin.slot.runtimeWindowID == wid {
                     unhideAndUnparkWindow(wid: wid, pid: pid)
                     AccessibilityBridge.shared.unminimizeWindowIfNeeded(windowID: wid, ownerPID: pid)
+                    promoteActiveStageSideAboveOverlappingOppositeIfNeeded(side: side, anchorFocusedWindowID: wid)
+                    onPanelsNeedSync?()
                     return
                 }
             }
@@ -2951,6 +3101,8 @@ public final class StageCoordinator {
                         recordLastFocusedSlot(stageID: stage.id, slotID: matchedSlot.id)
                         unhideAndUnparkWindow(wid: wid, pid: pid)
                         AccessibilityBridge.shared.unminimizeWindowIfNeeded(windowID: wid, ownerPID: pid)
+                        promoteActiveStageSideAboveOverlappingOppositeIfNeeded(side: stage.side, anchorFocusedWindowID: wid)
+                        onPanelsNeedSync?()
                         persistWorkspaceState()
                     }
                     return
@@ -2964,6 +3116,7 @@ public final class StageCoordinator {
             if let pin = activePinnedWindow(for: side), pin.slot.ownerPID == pid, !pin.slot.inNativeFullScreen {
                 if let pWID = pin.slot.runtimeWindowID {
                     currentlyFocusedWindowID = pWID
+                    promoteActiveStageSideAboveOverlappingOppositeIfNeeded(side: side, anchorFocusedWindowID: pWID)
                 }
                 onPanelsNeedSync?()
                 return
@@ -2975,7 +3128,10 @@ public final class StageCoordinator {
                     recordLastFocusedSlot(stageID: active.id, slotID: activeSlot.id)
                     if let wid = activeSlot.runtimeWindowID {
                         currentlyFocusedWindowID = wid
+                        promoteActiveStageSideAboveOverlappingOppositeIfNeeded(side: side, anchorFocusedWindowID: wid)
                     }
+                } else {
+                    promoteActiveStageSideAboveOverlappingOppositeIfNeeded(side: side, anchorFocusedWindowID: nil)
                 }
                 onPanelsNeedSync?()
                 return

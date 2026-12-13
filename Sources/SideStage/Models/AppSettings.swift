@@ -170,7 +170,7 @@ public struct MonitorDisplayProfile: Codable, Equatable, Identifiable, Sendable 
         isEnabled: Bool = true,
         rightStageEnabled: Bool = true,
         leftStageEnabled: Bool = false,
-        coupleDualStageWidths: Bool = true,
+        coupleDualStageWidths: Bool = false,
         rightStageWidthFraction: Double = 0.50,
         leftStageWidthFraction: Double = 0.50,
         rightRailCollapsed: Bool = false,
@@ -195,10 +195,10 @@ public struct MonitorDisplayProfile: Codable, Equatable, Identifiable, Sendable 
 }
 
 public struct PersistedSettingsPayload: Codable, Equatable, Sendable {
-    public var settingsSchemaVersion: Int = 2
+    public var settingsSchemaVersion: Int = 3
     public var rightStageEnabled: Bool = true
     public var leftStageEnabled: Bool = false
-    public var coupleDualStageWidths: Bool = true
+    public var coupleDualStageWidths: Bool = false
     public var rightStageWidthFraction: Double = 0.50
     public var leftStageWidthFraction: Double = 0.50
     public var rightRailCollapsed: Bool = false
@@ -263,13 +263,19 @@ public struct PersistedSettingsPayload: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let version = try c.decodeIfPresent(Int.self, forKey: .settingsSchemaVersion) ?? 1
-        settingsSchemaVersion = 2
+        settingsSchemaVersion = 3
         rightStageEnabled = try c.decodeIfPresent(Bool.self, forKey: .rightStageEnabled) ?? true
         leftStageEnabled = try c.decodeIfPresent(Bool.self, forKey: .leftStageEnabled) ?? false
-        coupleDualStageWidths = try c.decodeIfPresent(Bool.self, forKey: .coupleDualStageWidths) ?? true
+        let decodedCouple = try c.decodeIfPresent(Bool.self, forKey: .coupleDualStageWidths) ?? false
+        // Migrate v1/v2 single-side workspaces to uncoupled independent widths so enabling a second stage allows overlap up to 100%!
+        if version < 3 && !(leftStageEnabled && rightStageEnabled) {
+            coupleDualStageWidths = false
+        } else {
+            coupleDualStageWidths = decodedCouple
+        }
         rightStageWidthFraction = try c.decodeIfPresent(Double.self, forKey: .rightStageWidthFraction) ?? 0.50
-        let rawLeft = try c.decodeIfPresent(Double.self, forKey: .leftStageWidthFraction) ?? (1.0 - rightStageWidthFraction)
-        if version < 2 && leftStageEnabled && rightStageEnabled {
+        let rawLeft = try c.decodeIfPresent(Double.self, forKey: .leftStageWidthFraction) ?? 0.50
+        if version < 2 && leftStageEnabled && rightStageEnabled && coupleDualStageWidths {
             leftStageWidthFraction = max(0.18, min(0.82, 1.0 - rightStageWidthFraction))
         } else {
             leftStageWidthFraction = rawLeft
@@ -305,7 +311,13 @@ public struct PersistedSettingsPayload: Codable, Equatable, Sendable {
         resumeGuidedTourOnNextLaunch = try c.decodeIfPresent(Bool.self, forKey: .resumeGuidedTourOnNextLaunch) ?? false
         showDockIconAlways = try c.decodeIfPresent(Bool.self, forKey: .showDockIconAlways) ?? false
         disabledMonitorWindowBehavior = try c.decodeIfPresent(DisabledMonitorWindowBehavior.self, forKey: .disabledMonitorWindowBehavior) ?? .fillScreen
-        monitorProfiles = try c.decodeIfPresent([MonitorDisplayProfile].self, forKey: .monitorProfiles) ?? []
+        var loadedProfiles = try c.decodeIfPresent([MonitorDisplayProfile].self, forKey: .monitorProfiles) ?? []
+        if version < 3 {
+            for idx in loadedProfiles.indices where !(loadedProfiles[idx].leftStageEnabled && loadedProfiles[idx].rightStageEnabled) {
+                loadedProfiles[idx].coupleDualStageWidths = false
+            }
+        }
+        monitorProfiles = loadedProfiles
     }
 }
 
@@ -313,7 +325,8 @@ public struct PersistedSettingsPayload: Codable, Equatable, Sendable {
 @Observable
 public final class AppSettings {
     nonisolated public static let minStageWidthFraction: Double = 0.18
-    nonisolated public static let maxStageWidthFraction: Double = 0.82
+    nonisolated public static let maxStageWidthFraction: Double = 1.00
+    nonisolated public static let maxCoupledSplitStageWidthFraction: Double = 1.0 - minStageWidthFraction
     nonisolated public static let minThumbnailWidth: Double = 88.0
     nonisolated public static let maxThumbnailWidth: Double = 260.0
 
@@ -323,8 +336,8 @@ public final class AppSettings {
     public var rightStageEnabled: Bool = true {
         didSet {
             if !isLoading && rightStageEnabled && leftStageEnabled && coupleDualStageWidths {
-                leftStageWidthFraction = Self.clampFraction(1.0 - rightStageWidthFraction)
-                rightStageWidthFraction = Self.clampFraction(1.0 - leftStageWidthFraction)
+                rightStageWidthFraction = Self.clampCoupledSplitFraction(rightStageWidthFraction)
+                leftStageWidthFraction = Self.clampCoupledSplitFraction(1.0 - rightStageWidthFraction)
             }
             notifyChanged()
         }
@@ -333,18 +346,18 @@ public final class AppSettings {
     public var leftStageEnabled: Bool = false {
         didSet {
             if !isLoading && leftStageEnabled && rightStageEnabled && coupleDualStageWidths {
-                leftStageWidthFraction = Self.clampFraction(1.0 - rightStageWidthFraction)
-                rightStageWidthFraction = Self.clampFraction(1.0 - leftStageWidthFraction)
+                rightStageWidthFraction = Self.clampCoupledSplitFraction(rightStageWidthFraction)
+                leftStageWidthFraction = Self.clampCoupledSplitFraction(1.0 - rightStageWidthFraction)
             }
             notifyChanged()
         }
     }
 
-    public var coupleDualStageWidths: Bool = true {
+    public var coupleDualStageWidths: Bool = false {
         didSet {
             if !isLoading && coupleDualStageWidths && leftStageEnabled && rightStageEnabled {
-                leftStageWidthFraction = Self.clampFraction(1.0 - rightStageWidthFraction)
-                rightStageWidthFraction = Self.clampFraction(1.0 - leftStageWidthFraction)
+                rightStageWidthFraction = Self.clampCoupledSplitFraction(rightStageWidthFraction)
+                leftStageWidthFraction = Self.clampCoupledSplitFraction(1.0 - rightStageWidthFraction)
             }
             notifyChanged()
         }
@@ -384,6 +397,10 @@ public final class AppSettings {
         min(maxStageWidthFraction, max(minStageWidthFraction, raw))
     }
 
+    nonisolated public static func clampCoupledSplitFraction(_ raw: Double) -> Double {
+        min(maxCoupledSplitStageWidthFraction, max(minStageWidthFraction, raw))
+    }
+
     public var isFullSplitScreenActive: Bool {
         leftStageEnabled && rightStageEnabled && coupleDualStageWidths
     }
@@ -410,27 +427,25 @@ public final class AppSettings {
     }
 
     public func setStageWidthFraction(_ raw: Double, for side: StageSide) {
-        let clamped = Self.clampFraction(raw)
         let prevLoading = isLoading
         isLoading = true
-        switch side {
-        case .left:
-            leftStageWidthFraction = clamped
-            if rightStageEnabled {
-                if coupleDualStageWidths {
-                    rightStageWidthFraction = Self.clampFraction(1.0 - clamped)
-                } else if leftStageWidthFraction + rightStageWidthFraction > 1.0 {
-                    rightStageWidthFraction = max(Self.minStageWidthFraction, 1.0 - leftStageWidthFraction)
-                }
+        if leftStageEnabled && rightStageEnabled && coupleDualStageWidths {
+            let clamped = Self.clampCoupledSplitFraction(raw)
+            switch side {
+            case .left:
+                leftStageWidthFraction = clamped
+                rightStageWidthFraction = Self.clampCoupledSplitFraction(1.0 - clamped)
+            case .right:
+                rightStageWidthFraction = clamped
+                leftStageWidthFraction = Self.clampCoupledSplitFraction(1.0 - clamped)
             }
-        case .right:
-            rightStageWidthFraction = clamped
-            if leftStageEnabled {
-                if coupleDualStageWidths {
-                    leftStageWidthFraction = Self.clampFraction(1.0 - clamped)
-                } else if leftStageWidthFraction + rightStageWidthFraction > 1.0 {
-                    leftStageWidthFraction = max(Self.minStageWidthFraction, 1.0 - rightStageWidthFraction)
-                }
+        } else {
+            let clamped = Self.clampFraction(raw)
+            switch side {
+            case .left:
+                leftStageWidthFraction = clamped
+            case .right:
+                rightStageWidthFraction = clamped
             }
         }
         isLoading = prevLoading
@@ -580,10 +595,11 @@ public final class AppSettings {
         rightStageEnabled = profile.rightStageEnabled
         leftStageEnabled = profile.leftStageEnabled
         coupleDualStageWidths = profile.coupleDualStageWidths
-        rightStageWidthFraction = Self.clampFraction(profile.rightStageWidthFraction)
         if profile.leftStageEnabled && profile.rightStageEnabled && profile.coupleDualStageWidths {
-            leftStageWidthFraction = Self.clampFraction(1.0 - rightStageWidthFraction)
+            rightStageWidthFraction = Self.clampCoupledSplitFraction(profile.rightStageWidthFraction)
+            leftStageWidthFraction = Self.clampCoupledSplitFraction(1.0 - rightStageWidthFraction)
         } else {
+            rightStageWidthFraction = Self.clampFraction(profile.rightStageWidthFraction)
             leftStageWidthFraction = Self.clampFraction(profile.leftStageWidthFraction)
         }
         rightRailCollapsed = profile.rightRailCollapsed
@@ -600,10 +616,11 @@ public final class AppSettings {
         rightStageEnabled = p.rightStageEnabled
         leftStageEnabled = p.leftStageEnabled
         coupleDualStageWidths = p.coupleDualStageWidths
-        rightStageWidthFraction = Self.clampFraction(p.rightStageWidthFraction)
         if p.leftStageEnabled && p.rightStageEnabled && p.coupleDualStageWidths {
-            leftStageWidthFraction = Self.clampFraction(1.0 - rightStageWidthFraction)
+            rightStageWidthFraction = Self.clampCoupledSplitFraction(p.rightStageWidthFraction)
+            leftStageWidthFraction = Self.clampCoupledSplitFraction(1.0 - rightStageWidthFraction)
         } else {
+            rightStageWidthFraction = Self.clampFraction(p.rightStageWidthFraction)
             leftStageWidthFraction = Self.clampFraction(p.leftStageWidthFraction)
         }
         rightRailCollapsed = p.rightRailCollapsed
@@ -632,7 +649,7 @@ public final class AppSettings {
 
     public var payload: PersistedSettingsPayload {
         var p = PersistedSettingsPayload()
-        p.settingsSchemaVersion = 2
+        p.settingsSchemaVersion = 3
         p.rightStageEnabled = rightStageEnabled
         p.leftStageEnabled = leftStageEnabled
         p.coupleDualStageWidths = coupleDualStageWidths

@@ -72,9 +72,9 @@ After rebuilding, relaunch with `/usr/bin/open build/SideStage.app` (never leave
 4. **Never set `kAXFrontmostAttribute = true` unconditionally when focusing a single window:**
    - Prefer `SkyLightBridge.focusWindowProcess` (`kCPSUserGenerated = 0x200`) + `kAXRaiseAction` so focusing one window of a multi-window app (e.g. Safari, Teams) does not pull unstaged secondary windows above desktop windows.
 5. **Preserve z-order layering:**
-   - Docked `railPanels` sit at `NSWindow.Level.normal - 1` (`layer = -1`) so unstaged desktop windows pass over stage thumbnails.
-   - Pop-out/peeking rails sit at `floating + 3`.
-   - Resize handles (`boundaryHandlePanels`, `splitDividerPanels`, `pinnedDividerPanels`, docked `railResizeHandlePanels`) sit in `layer = 0` ordered `.above` `topmostVisibleStageWindowID` — above stage windows so they are never buried, and below higher unstaged desktop windows.
+   - Docked `railPanels` sit in `layer = 0` (`NSWindow.Level.normal`) ordered immediately `.above` `topmostVisibleStageWindowID` so foreground unstaged desktop windows pass over stage thumbnails while background desktop windows behind the active stage never bury the stage rail.
+   - Pop-out/peeking/spotlighted rails sit at `floating + 3`.
+   - Resize handles (`boundaryHandlePanels`, `splitDividerPanels`, `pinnedDividerPanels`, docked `railResizeHandlePanels`) sit in `layer = 0` ordered `.above` `topmostVisibleStageWindowID` (or `.above` `railPanels` for `railResizeHandlePanels`) — above stage windows so they are never buried, and below higher unstaged desktop windows.
    - `transitionPanel` must stay strictly bounded to `primaryVisibleDisplayCGRect` (below the menu bar) and ordered out when idle.
 6. **Keep pure geometry & layout math testable:**
    - All geometry, easing curves, split trees, cross-stage pin L-complements, and monitor-switch window placement logic must live in pure functions in `ScreenGeometry.swift` / `StageModels.swift` with unit test coverage in `Tests/SideStageTests/SideStageCoreTests.swift`.

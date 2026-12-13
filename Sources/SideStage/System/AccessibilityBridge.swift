@@ -802,6 +802,35 @@ public final class AccessibilityBridge {
         return nil
     }
 
+    /// Returns `true` when another regular (`layer == 0`) app window sits higher in WindowServer's front-to-back
+    /// z-order than `windowID` and overlaps `targetRect`, allowing screen-edge push to peek a docked Stage Rail
+    /// over a foreground unstaged window without affecting unoccluded docked rails.
+    public func isWindowOccludedByHigherNormalWindow(windowID: UInt32, targetRect: CGRect) -> Bool {
+        guard windowID != 0,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        let checkRect = targetRect.insetBy(dx: 4.0, dy: 8.0)
+        for info in list {
+            let wid = info[kCGWindowNumber as String] as? UInt32 ?? 0
+            if wid == windowID {
+                return false
+            }
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            guard layer == 0 else { continue }
+            let ownerPID = info[kCGWindowOwnerPID as String] as? Int32 ?? 0
+            guard ownerPID != ownPID else { continue }
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
+            guard alpha > 0.05 else { continue }
+            if let bDict = info[kCGWindowBounds as String] as? NSDictionary,
+               let rect = CGRect(dictionaryRepresentation: bDict),
+               rect.intersects(checkRect) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Returns `true` if `pid` currently has ANY visible window or floating overlay panel on screen (including
     /// MS Teams Call PiP, Screen-Sharing toolbar, or a second unstaged Safari/Teams window) that is NOT in `stagedWindowIDs`!
     public func hasAnyUnstagedVisibleWindowOnScreen(

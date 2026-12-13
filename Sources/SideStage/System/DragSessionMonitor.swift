@@ -129,6 +129,8 @@ public final class DragSessionMonitor {
     public var railHitTester: (CGPoint) -> (side: StageSide, stageID: UUID?)? = { _ in nil }
     @ObservationIgnored
     public var canEdgePeekForSide: (StageSide) -> Bool = { _ in false }
+    @ObservationIgnored
+    public var canKeepEdgePeekOpenForSide: (StageSide) -> Bool = { _ in false }
 
     // Callbacks
     @ObservationIgnored
@@ -275,7 +277,7 @@ public final class DragSessionMonitor {
 
         // 1. If a sidebar is currently popped up as an overlay, keep it open while cursor stays near it!
         if let activePeek = peekingRailSide {
-            if !canEdgePeekForSide(activePeek) {
+            if !canKeepEdgePeekOpenForSide(activePeek) {
                 peekingRailSide = nil
                 return
             }
@@ -301,14 +303,14 @@ public final class DragSessionMonitor {
             return
         }
 
-        // 2. Otherwise check if cursor is touching/pushing against an auto-hidden screen edge!
+        // 2. Otherwise check if cursor is touching/pushing against a screen edge (pure math first -> zero IPC across screen!)
         var touchingSide: StageSide?
-        for (side, geom) in edgeGeoms where canEdgePeekForSide(side) {
+        for (side, geom) in edgeGeoms {
             let validY = mouseCG.y >= geom.visibleDisplayCGRect.minY + 32.0 && mouseCG.y <= geom.visibleDisplayCGRect.maxY - 32.0
             guard validY else { continue }
             let atLeft = (side == .left && mouseCG.x <= geom.fullDisplayCGRect.minX + 2.0)
             let atRight = (side == .right && mouseCG.x >= geom.fullDisplayCGRect.maxX - 2.0)
-            if atLeft || atRight {
+            if (atLeft || atRight) && canEdgePeekForSide(side) {
                 touchingSide = side
                 break
             }
@@ -581,7 +583,19 @@ public final class DragSessionMonitor {
 
         // Priority 0: Mashing cursor against the TOP or BOTTOM edge of an enabled Stage Area ->
         // Recommends pinning the window across ALL stages on that side!
-        for side in StageSide.allCases {
+        // When Left and Right stages overlap, prefer the side whose half of the overlap zone the cursor is in!
+        let orderedPinSides: [StageSide] = {
+            if let leftGeom = geoms[.left], let rightGeom = geoms[.right] {
+                let overlapMinX = max(leftGeom.stageWindowCGRect.minX, rightGeom.stageWindowCGRect.minX)
+                let overlapMaxX = min(leftGeom.stageWindowCGRect.maxX, rightGeom.stageWindowCGRect.maxX)
+                if overlapMaxX > overlapMinX {
+                    let overlapMidX = (overlapMinX + overlapMaxX) * 0.5
+                    return (mouseCG.x < overlapMidX) ? [.left, .right] : [.right, .left]
+                }
+            }
+            return StageSide.allCases
+        }()
+        for side in orderedPinSides {
             guard let geom = geoms[side] else { continue }
             let stageRect = geom.stageWindowCGRect
             let withinStageX = mouseCG.x >= stageRect.minX + 12.0 && mouseCG.x <= stageRect.maxX - 12.0

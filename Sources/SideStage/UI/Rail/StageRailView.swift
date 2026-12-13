@@ -36,6 +36,11 @@ public struct StageRailView: View {
         let showHeaders = !coordinator.settings.hideThumbnailHeaders
         let activePinned = coordinator.activePinnedWindow(for: side)
         let isHoveringSidebarNew = (dragTarget?.side == side && dragTarget?.operation == .newStage && dragTarget?.isHoveringSidebarNewStage == true)
+        let isPopoverDrawer = geom.isRailCollapsed
+            || geom.isRailPeekingOverlay
+            || coordinator.settings.railLayoutMode == .floatingOverlay
+            || isSpotlightPulsing
+            || (coordinator.dragMonitor.activeEdgePull?.side == side)
 
         ZStack(alignment: side == .right ? .leading : .trailing) {
             VStack(spacing: 6) {
@@ -219,29 +224,30 @@ public struct StageRailView: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .padding(.horizontal, geom.isRailCollapsed ? StageSideGeometry.peekContainerPadding : 0)
-            .padding(.vertical, geom.isRailCollapsed ? StageSideGeometry.peekContainerPadding : 4)
+            .padding(.top, isPopoverDrawer ? 6 : 2)
+            .padding(.bottom, isPopoverDrawer ? 6 : 0)
             .background {
-                // When hidden & popped up on hover (or spotlight-pulsing), render a padded frosted-glass floating drawer!
-                if geom.isRailCollapsed || isSpotlightPulsing {
-                    let trayShape = RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    ZStack {
-                        PureFrostedBackdropView()
+                // Full top-to-bottom native frosted-glass popover surface (casts native macOS WindowServer drop shadow via `panel.hasShadow`)!
+                if isPopoverDrawer {
+                    ZStack(alignment: side == .right ? .leading : .trailing) {
+                        PopoverDrawerBackdropView()
                         Color(nsColor: .windowBackgroundColor)
-                            .opacity(0.24)
+                            .opacity(0.16)
                         if isSpotlightPulsing {
                             Color.cyan.opacity(0.22)
                         }
+                        if isSpotlightPulsing {
+                            Rectangle()
+                                .strokeBorder(Color.cyan, lineWidth: 2.4)
+                        } else {
+                            Rectangle()
+                                .fill(Color.white.opacity(0.26))
+                                .frame(width: 1.0)
+                                .frame(maxHeight: .infinity)
+                        }
                     }
-                    .clipShape(trayShape)
-                    .overlay {
-                        trayShape
-                            .strokeBorder(
-                                isSpotlightPulsing ? Color.cyan : Color.white.opacity(0.28),
-                                lineWidth: isSpotlightPulsing ? 2.4 : 0.9
-                            )
-                    }
-                    .shadow(color: .black.opacity(0.32), radius: 16, x: 0, y: 6)
                 }
             }
             .onChange(of: coordinator.settings.railHighlightPulseCount) { _, _ in
@@ -679,5 +685,24 @@ public struct StageRailView: View {
                     coordinator.handleThumbnailRailResizeDrag(side: side, cursorCGX: mouseCG.x, isEnded: true)
                 }
         )
+    }
+}
+
+/// Native full-height popover frosted glass (`NSVisualEffectView` `.popover` + `.behindWindow`) that spans top-to-bottom
+/// and provides an opaque shadow silhouette to WindowServer when `FloatingGlassPanel.hasShadow == true`.
+private struct PopoverDrawerBackdropView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let vfx = NSVisualEffectView()
+        vfx.wantsLayer = true
+        vfx.material = .popover
+        vfx.blendingMode = .behindWindow
+        vfx.state = .active
+        return vfx
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        if nsView.state != .active {
+            nsView.state = .active
+        }
     }
 }

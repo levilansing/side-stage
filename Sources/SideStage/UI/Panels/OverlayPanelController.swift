@@ -24,6 +24,10 @@ public final class OverlayPanelController {
         coordinator.interactivePanelWindowNumbersProvider = { [weak self] in
             self?.allInteractiveWindowNumbers() ?? []
         }
+        coordinator.railPanelWindowIDProvider = { [weak self] side in
+            guard let num = self?.railPanels[side]?.windowNumber, num > 0 else { return nil }
+            return UInt32(num)
+        }
         coordinator.onPanelsNeedSync = { [weak self] in
             self?.syncAllPanels()
         }
@@ -64,6 +68,7 @@ public final class OverlayPanelController {
             _ = coordinator.activeSplitResizePreview
             _ = coordinator.activePinnedResizePreview
             _ = coordinator.isActivelyResizingRailSide
+            _ = coordinator.isRailSpotlightElevated
             _ = coordinator.pinnedWindowsBySide
             _ = coordinator.activeManagedDisplayID
             _ = coordinator.settings.rightStageEnabled
@@ -208,9 +213,11 @@ public final class OverlayPanelController {
             let isTargetingThisRailDuringDrag = isDraggingWindow && dragTarget?.side == side && dragTarget?.isHoveringSidebarNewStage == true
 
             // A. Thumbnail Rail Panel:
-            //    - Docked at rest: sits BELOW normal unstaged desktop windows (`normal - 1`) so non-staged windows float over it!
-            //    - Pop-out (edge peek / pull / floating overlay mode / active sidebar drop preview): sits ON TOP (`floating + 3`)!
+            //    - Docked at rest: sits in `layer == 0` (`.normal`) ordered immediately `.above` the active stage's
+            //      topmost window so background desktop windows never bury the rail while higher unstaged windows pass over it!
+            //    - Pop-out (edge peek / pull / floating overlay mode / active sidebar drop preview / spotlight): sits ON TOP (`floating + 3`)!
             let shouldShowRail = (sideEnabled && geom.isRailCurrentlyVisible) || isPullingThisSide
+            let forceFrontEmptyRail = coordinator.consumePendingEmptyStageRailFrontOrder(for: side)
             if shouldShowRail {
                 let railAppKit = ScreenCoordinateConverter.cgToAppKit(geom.railCGRect)
                 let hiddenAppKit = ScreenCoordinateConverter.cgToAppKit(geom.hiddenRailCGRect)
@@ -221,40 +228,62 @@ public final class OverlayPanelController {
                     || isPullingThisSide
                     || coordinator.settings.railLayoutMode == .floatingOverlay
                     || isTargetingThisRailDuringDrag
-                let desiredLevel: NSWindow.Level = shouldFloatOnTop
-                    ? NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 3)
-                    : NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue - 1)
-                if panel.isFloatingPanel != shouldFloatOnTop {
-                    panel.isFloatingPanel = shouldFloatOnTop
-                }
-                if panel.level != desiredLevel {
-                    panel.level = desiredLevel
-                }
+                    || coordinator.isRailSpotlightElevated
 
                 railAnimGeneration[side, default: 0] &+= 1
                 let wasDismissing = railIsDismissing.remove(side) != nil
 
-                if geom.isRailPeekingOverlay && (!panel.isVisible || wasDismissing) {
-                    if !panel.isVisible {
-                        panel.setFrame(hiddenAppKit, display: false)
-                        panel.alphaValue = 0.0
-                        panel.orderFrontRegardless()
-                        panel.contentView?.layoutSubtreeIfNeeded()
+                if shouldFloatOnTop {
+                    let desiredLevel = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 3)
+                    let transitionedToFloat = !panel.isFloatingPanel || panel.level != desiredLevel
+                    if !panel.isFloatingPanel {
+                        panel.isFloatingPanel = true
                     }
-                    NSAnimationContext.runAnimationGroup { ctx in
-                        ctx.duration = 0.15
-                        ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                        panel.animator().setFrame(railAppKit, display: true)
-                        panel.animator().alphaValue = 1.0
+                    if panel.level != desiredLevel {
+                        panel.level = desiredLevel
+                    }
+                    if !panel.hasShadow {
+                        panel.hasShadow = true
+                        panel.invalidateShadow()
+                    }
+
+                    if geom.isRailPeekingOverlay && geom.isRailCollapsed && (!panel.isVisible || wasDismissing) {
+                        if !panel.isVisible {
+                            panel.setFrame(hiddenAppKit, display: false)
+                            panel.alphaValue = 0.0
+                            panel.orderFrontRegardless()
+                            panel.contentView?.layoutSubtreeIfNeeded()
+                        }
+                        NSAnimationContext.runAnimationGroup({ ctx in
+                            ctx.duration = 0.15
+                            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                            panel.animator().setFrame(railAppKit, display: true)
+                            panel.animator().alphaValue = 1.0
+                        }, completionHandler: {
+                            Task { @MainActor in
+                                panel.invalidateShadow()
+                            }
+                        })
+                    } else {
+                        panel.alphaValue = 1.0
+                        if panel.frame != railAppKit {
+                            panel.setFrame(railAppKit, display: true)
+                            panel.invalidateShadow()
+                        }
+                        if !panel.isVisible || transitionedToFloat {
+                            panel.orderFrontRegardless()
+                            panel.invalidateShadow()
+                        }
                     }
                 } else {
+                    if panel.hasShadow {
+                        panel.hasShadow = false
+                    }
                     panel.alphaValue = 1.0
                     if panel.frame != railAppKit {
                         panel.setFrame(railAppKit, display: true)
                     }
-                    if !panel.isVisible {
-                        panel.orderFrontRegardless()
-                    }
+                    orderDockedRailPanel(panel, for: side, forceFrontIfUnanchored: forceFrontEmptyRail)
                 }
             } else if let panel = railPanels[side], panel.isVisible, !railIsDismissing.contains(side) {
                 if sideEnabled && geom.isRailCollapsed {
@@ -311,12 +340,20 @@ public final class OverlayPanelController {
                     rHandle.setFrame(rHandleAppKit, display: !isDraggingThisRail)
                 }
                 if !isDraggingThisRail {
-                    let railFloats = geom.isRailPeekingOverlay || coordinator.settings.railLayoutMode == .floatingOverlay
+                    let railFloats = geom.isRailPeekingOverlay
+                        || coordinator.settings.railLayoutMode == .floatingOverlay
+                        || coordinator.isRailSpotlightElevated
                     if railFloats {
                         let floatHandleLevel = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 4)
                         if !rHandle.isFloatingPanel { rHandle.isFloatingPanel = true }
                         if rHandle.level != floatHandleLevel { rHandle.level = floatHandleLevel }
                         if !rHandle.isVisible { rHandle.orderFrontRegardless() }
+                    } else if let railPanel = railPanels[side],
+                              railPanel.isVisible,
+                              !railPanel.isFloatingPanel,
+                              railPanel.level == .normal,
+                              railPanel.windowNumber > 0 {
+                        orderPanelImmediatelyAbove(rHandle, anchorWID: UInt32(railPanel.windowNumber))
                     } else {
                         orderResizeHandlePanel(rHandle, for: side, coupledSplit: false)
                     }
@@ -412,7 +449,7 @@ public final class OverlayPanelController {
         }
         let panel = FloatingGlassPanel(
             frame: initialFrame,
-            level: NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue - 1),
+            level: .normal,
             ignoresMouseEvents: false,
             allowKey: false
         )
@@ -425,6 +462,41 @@ public final class OverlayPanelController {
         panel.setFrame(initialFrame, display: true)
         railPanels[side] = panel
         return panel
+    }
+
+    private func orderPanelImmediatelyAbove(_ panel: FloatingGlassPanel, anchorWID: UInt32) {
+        if panel.isFloatingPanel {
+            panel.isFloatingPanel = false
+        }
+        if panel.level != .normal {
+            panel.level = .normal
+        }
+        panel.order(.above, relativeTo: Int(anchorWID))
+        if panel.windowNumber > 0 {
+            _ = SkyLightBridge.shared.orderWindowAbove(UInt32(panel.windowNumber), relativeTo: anchorWID)
+        }
+    }
+
+    private func orderDockedRailPanel(
+        _ panel: FloatingGlassPanel,
+        for side: StageSide,
+        forceFrontIfUnanchored: Bool
+    ) {
+        let wasFloating = panel.isFloatingPanel || panel.level != .normal
+        if panel.isFloatingPanel {
+            panel.isFloatingPanel = false
+        }
+        if panel.level != .normal {
+            panel.level = .normal
+        }
+        if let anchorWID = coordinator.topmostVisibleStageWindowID(for: side, includeOtherSideIfCoupled: true) {
+            panel.order(.above, relativeTo: Int(anchorWID))
+            if panel.windowNumber > 0 {
+                _ = SkyLightBridge.shared.orderWindowAbove(UInt32(panel.windowNumber), relativeTo: anchorWID)
+            }
+        } else if !panel.isVisible || wasFloating || forceFrontIfUnanchored {
+            panel.orderFrontRegardless()
+        }
     }
 
     private func ensureEdgePullPanel(for side: StageSide, initialFrame: NSRect) -> FloatingGlassPanel {
