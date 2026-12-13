@@ -1,0 +1,22 @@
+# Swift Package Manager & Build Artifacts
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+Package.resolved
+
+# macOS Metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Editor & Local Tooling
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
